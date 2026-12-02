@@ -54,14 +54,20 @@ def get_access_token(account: str):
         return data.get("access_token", "0"), data.get("open_id", "0")
 
 def find_protobuf_start(data: bytes) -> int:
-    # Method 1: "IND" / BD / PK region pattern dhoondo
+    # Jodi response JSON hoy, protobuf start khojar dorkar nai
+    if data.startswith(b'{') or data.startswith(b'['):
+        return -1
+
+    # Method 1: Dynamic region check (IND, BD, PK, SG, etc.)
     for i in range(1, len(data) - 4):
-        if data[i] == 0x12 and data[i+1] == 0x03:
-            reg = data[i+2:i+5]
-            if reg.isalpha() and reg.isupper():
-                for j in range(i - 1, max(i - 20, -1), -1):
-                    if data[j] == 0x08:
-                        return j
+        if data[i] == 0x12:  # Field 2 (string) = Region
+            length = data[i+1]
+            if 2 <= length <= 4:
+                reg = data[i+2:i+2+length]
+                if reg.isalpha() and reg.isupper():
+                    for j in range(i - 1, max(i - 20, -1), -1):
+                        if data[j] == 0x08:  # Field 1 = Account ID
+                            return j
 
     # Method 2: JWT token marker
     jwt_marker = data.find(b'B\xe7\x05eyJ')
@@ -110,10 +116,15 @@ def generate_jwt_token(uid: str, password: str):
 
     with httpx.Client() as client:
         resp = client.post(url, data=payload, headers=headers)
+        
+        # Check if Garena returned a JSON error (like IP block or expired token)
+        if resp.content.startswith(b'{'):
+            raise Exception(f"Garena Error (JSON): {resp.text}")
+
         start_idx = find_protobuf_start(resp.content)
 
         if start_idx == -1:
-            raise Exception("Protobuf start not found in server response")
+            raise Exception(f"Protobuf start not found. Raw Hex: {resp.content[:50].hex()}")
 
         proto_data = resp.content[start_idx:]
         
@@ -122,7 +133,8 @@ def generate_jwt_token(uid: str, password: str):
                 decode_protobuf(proto_data, FreeFire_pb2.LoginRes)
             ))
         except Exception as parse_err:
-            raise Exception(f"Failed to parse LoginRes: {parse_err}")
+            # Print the hex to see what's actually being parsed
+            raise Exception(f"Failed to parse LoginRes. Hex: {proto_data[:50].hex()}. Err: {str(parse_err)}")
 
         # === Final Response ===
         response_data = {
@@ -133,8 +145,8 @@ def generate_jwt_token(uid: str, password: str):
             "region": msg.get("notiRegion", ""),
             "serverUrl": msg.get("serverUrl", ""),
             "token": f"{msg.get('token', '')}",
-            "access_token": token_val,  # <--- Add kora hoyeche
-            "open_id": open_id          # <--- Add kora hoyeche
+            "access_token": token_val,
+            "open_id": open_id
         }
 
         return response_data
@@ -152,12 +164,11 @@ def get_jwt_token():
         token_data = generate_jwt_token(uid, password)
         return jsonify(token_data), 200
     except Exception as e:
-        return jsonify({"error": f"Failed to generate token: {str(e)}"}), 500
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route('/oauth', methods=['GET'])
 def get_oauth_only():
-    """Shudhu Access Token + Open ID ber korar jonno area endpoint"""
     uid = request.args.get('uid')
     password = request.args.get('password')
 
