@@ -1,3 +1,4 @@
+import os
 import time
 import httpx
 import json
@@ -15,7 +16,6 @@ MAIN_IV = base64.b64decode('Nm95WkRyMjJFM3ljaGpNJQ==')
 RELEASEVERSION = "OB55"
 USERAGENT = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 LOGIN_URL = "https://loginbp.ppmainecoonghj.com/"
-CLIENT_URL = "https://clientbp.ppmainecoonghj.com/"
 
 # === Flask App Setup ===
 app = Flask(__name__)
@@ -54,45 +54,41 @@ def get_access_token(account: str):
         return data.get("access_token", "0"), data.get("open_id", "0")
 
 def find_protobuf_start(data: bytes) -> int:
-    """
-    LoginRes protobuf hamesha field markers ke saath start hota hai.
-    Hum response me se woh index dhoondhte hain jahan se valid protobuf start hota hai.
-    Common markers: 
-      - \x08 (field 1 varint - accountId ya similar)
-      - \x12\x03IND pattern (region field)
-    """
-    # Method 1: "IND" pattern dhoondo (region field ke saath aata hai)
-    # \x12\x03IND = field 2 (string, len 3), "IND"
-    idx = data.find(b'\x12\x03IND')
-    if idx != -1:
-        # \x12 se pehle \x08 (field 1) hota hai — wahan se start karo
-        # \x08 wala byte dhoondo idx se pehle
-        for i in range(idx - 1, max(idx - 20, -1), -1):
-            if data[i] == 0x08:
-                return i
+    # Jodi response JSON hoy, protobuf start khojar dorkar nai
+    if data.startswith(b'{') or data.startswith(b'['):
+        return -1
 
-    # Method 2: JWT token ke just pehle wala protobuf field (B\xe7\x05) dhoondo
+    # Method 1: Dynamic region check (IND, BD, PK, SG, etc.)
+    for i in range(1, len(data) - 4):
+        if data[i] == 0x12:  # Field 2 (string) = Region
+            length = data[i+1]
+            if 2 <= length <= 4:
+                reg = data[i+2:i+2+length]
+                if reg.isalpha() and reg.isupper():
+                    for j in range(i - 1, max(i - 20, -1), -1):
+                        if data[j] == 0x08:  # Field 1 = Account ID
+                            return j
+
+    # Method 2: JWT token marker
     jwt_marker = data.find(b'B\xe7\x05eyJ')
     if jwt_marker != -1:
-        # Usse pehle \x08 dhoondo
         for i in range(jwt_marker - 1, max(jwt_marker - 200, -1), -1):
             if data[i] == 0x08:
                 return i
 
-    # Method 3: Fallback — pehla \x08 dhoondo
+    # Method 3: Fallback
     return data.find(b'\x08')
 
 def generate_jwt_token(uid: str, password: str):
-    # Create account string from UID and password
     account = f"uid={uid}&password={password}"
 
-    # Get access token and open_id
+    # Step 1: Access Token + Open ID
     token_val, open_id = get_access_token(account)
 
     if token_val == "0" or open_id == "0":
         raise Exception("Invalid UID or Password — access token not received")
 
-    # Prepare login request
+    # Step 2: MajorLogin
     body = json.dumps({
         "open_id": open_id,
         "open_id_type": "4",
@@ -100,11 +96,9 @@ def generate_jwt_token(uid: str, password: str):
         "orign_platform_type": "4"
     })
 
-    # Convert to protobuf and encrypt
     proto_bytes = json_to_proto(body, FreeFire_pb2.LoginReq())
     payload = aes_cbc_encrypt(MAIN_KEY, MAIN_IV, proto_bytes)
 
-    # Send login request
     url = f"{LOGIN_URL}MajorLogin"
     headers = {
         'User-Agent': USERAGENT,
@@ -122,34 +116,27 @@ def generate_jwt_token(uid: str, password: str):
 
     with httpx.Client() as client:
         resp = client.post(url, data=payload, headers=headers)
+        
+        # Check if Garena returned a JSON error (like IP block or expired token)
+        if resp.content.startswith(b'{'):
+            raise Exception(f"Garena Error (JSON): {resp.text}")
 
-        print(f"=== HTTP {resp.status_code} | Content-Length: {len(resp.content)} ===")
-
-        # === Protobuf ka correct start dhoondo ===
         start_idx = find_protobuf_start(resp.content)
 
         if start_idx == -1:
-            raise Exception(
-                f"Protobuf start not found. Raw: {resp.content[:300]}"
-            )
+            raise Exception(f"Protobuf start not found. Raw Hex: {resp.content[:50].hex()}")
 
         proto_data = resp.content[start_idx:]
-        print(f"=== Protobuf starts at index {start_idx} ===")
-        print(f"=== Proto data (first 200 bytes): {proto_data[:200]} ===")
-
-        # Parse protobuf
+        
         try:
             msg = json.loads(json_format.MessageToJson(
                 decode_protobuf(proto_data, FreeFire_pb2.LoginRes)
             ))
         except Exception as parse_err:
-            raise Exception(
-                f"Failed to parse LoginRes from index {start_idx}. "
-                f"Raw (from start): {resp.content[start_idx:start_idx+300]}. "
-                f"Error: {parse_err}"
-            )
+            # Print the hex to see what's actually being parsed
+            raise Exception(f"Failed to parse LoginRes. Hex: {proto_data[:50].hex()}. Err: {str(parse_err)}")
 
-        # Prepare response
+        # === Final Response ===
         response_data = {
             "account_Id": msg.get("accountId", ""),
             "agoraEnvironment": msg.get("agoraEnvironment", "live"),
@@ -157,7 +144,9 @@ def generate_jwt_token(uid: str, password: str):
             "lockRegion": msg.get("lockRegion", ""),
             "region": msg.get("notiRegion", ""),
             "serverUrl": msg.get("serverUrl", ""),
-            "token": f"{msg.get('token', '')}"
+            "token": f"{msg.get('token', '')}",
+            "access_token": token_val,
+            "open_id": open_id
         }
 
         return response_data
@@ -175,7 +164,34 @@ def get_jwt_token():
         token_data = generate_jwt_token(uid, password)
         return jsonify(token_data), 200
     except Exception as e:
-        return jsonify({"error": f"Failed to generate token: {str(e)}"}), 500
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/oauth', methods=['GET'])
+def get_oauth_only():
+    uid = request.args.get('uid')
+    password = request.args.get('password')
+
+    if not uid or not password:
+        return jsonify({"error": "Both uid and password parameters are required"}), 400
+
+    try:
+        account = f"uid={uid}&password={password}"
+        access_token, open_id = get_access_token(account)
+        
+        if access_token == "0" or open_id == "0":
+            return jsonify({"error": "Invalid UID or Password — access token not received"}), 401
+            
+        return jsonify({
+            "status": "success",
+            "uid": uid,
+            "access_token": access_token,
+            "open_id": open_id
+        }), 200
+    except Exception as e:
+        return jsonify({"error": f"Failed: {str(e)}"}), 500
+
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
