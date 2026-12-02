@@ -54,18 +54,18 @@ def get_access_token(account: str):
         return data.get("access_token", "0"), data.get("open_id", "0")
 
 def find_protobuf_start(data: bytes) -> int:
-    # Jodi response JSON hoy, protobuf start khojar dorkar nai
     if data.startswith(b'{') or data.startswith(b'['):
         return -1
 
-    # Method 1: Dynamic region check (IND, BD, PK, SG, etc.)
+    # Method 1: Dynamic region check (IND, BD, EUROPE, PK, SG, etc.)
     for i in range(1, len(data) - 4):
         if data[i] == 0x12:  # Field 2 (string) = Region
             length = data[i+1]
-            if 2 <= length <= 4:
+            # EUROPE is 6 chars, length <= 15 allows all regions
+            if 2 <= length <= 15:
                 reg = data[i+2:i+2+length]
-                if reg.isalpha() and reg.isupper():
-                    for j in range(i - 1, max(i - 20, -1), -1):
+                if all(65 <= c <= 90 for c in reg): # Check A-Z
+                    for j in range(i - 1, max(i - 40, -1), -1):
                         if data[j] == 0x08:  # Field 1 = Account ID
                             return j
 
@@ -117,7 +117,6 @@ def generate_jwt_token(uid: str, password: str):
     with httpx.Client() as client:
         resp = client.post(url, data=payload, headers=headers)
         
-        # Check if Garena returned a JSON error (like IP block or expired token)
         if resp.content.startswith(b'{'):
             raise Exception(f"Garena Error (JSON): {resp.text}")
 
@@ -133,10 +132,8 @@ def generate_jwt_token(uid: str, password: str):
                 decode_protobuf(proto_data, FreeFire_pb2.LoginRes)
             ))
         except Exception as parse_err:
-            # Print the hex to see what's actually being parsed
             raise Exception(f"Failed to parse LoginRes. Hex: {proto_data[:50].hex()}. Err: {str(parse_err)}")
 
-        # === Final Response ===
         response_data = {
             "account_Id": msg.get("accountId", ""),
             "agoraEnvironment": msg.get("agoraEnvironment", "live"),
